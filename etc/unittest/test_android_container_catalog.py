@@ -1281,6 +1281,8 @@ class DesktopExitTest(unittest.TestCase):
             self.assertLess(text.index("\n    clear_account_locks")
                             if text is installer
                             else text.index("\nclear_account_locks"),
-                            text.index("dpkg --configure -a"))
+                            text.index("\n    dpkg --configure -a")
+                            if text is installer
+                            else text.index("dpkg --configure -a"))
             self.assertRegex(
                 text, r"clear_account_locks\n\s*dpkg --configure -a")

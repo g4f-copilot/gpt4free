@@ -125,25 +125,116 @@ clear_account_locks() {
 # if the account lock is contended or stale, leaving novnc unconfigured.
 # Create the group up front, while we hold the provisioning flock and can
 # clear/wait out locks ourselves; the postinst then finds it and skips
-# groupadd entirely. Best effort: if this fails, apt still gets its try.
+# groupadd entirely.
+#
+# Device evidence (2026-12-26): on an already-broken install, deleting
+# every /etc/group.* lock and running dpkg --configure -a immediately
+# recreated the failure (groupadd: /etc/group.2738: lock file already
+# used, exit 82); after creating the group by hand the postinst then
+# died the same way in useradd (/etc/passwd.4537). Under PRoot's
+# hardlink emulation shadow-utils' own lock check fails even with no
+# stale lock and no concurrent holder, so clearing locks can never
+# repair such an install: both the nova group AND user must exist
+# before any dpkg --configure runs, and groupadd/useradd alone cannot
+# create them. Fall back to appending directly to /etc/group,
+# /etc/gshadow, /etc/passwd and /etc/shadow — we hold the provisioning
+# flock, so no other writer races the append.
+nova_group_exists() {
+    if command -v getent >/dev/null 2>&1 \
+        && getent group nova >/dev/null 2>&1; then
+        return 0
+    fi
+    [ -f "$ETC_DIR/group" ] && grep -q '^nova:' "$ETC_DIR/group"
+}
+
+append_nova_group() {
+    [ -f "$ETC_DIR/group" ] && [ -w "$ETC_DIR/group" ] || return 1
+    nova_group_exists && return 0
+    # Prefer gid 101 (what novnc's postinst asks for); if another group
+    # owns it, take the first free system gid — the postinst only needs
+    # the name to exist.
+    gid=101
+    while grep -q "^[^:]*:[^:]*:$gid:" "$ETC_DIR/group"; do
+        gid=$((gid + 1))
+        [ "$gid" -lt 1000 ] || return 1
+    done
+    printf 'nova:x:%s:\n' "$gid" >> "$ETC_DIR/group" || return 1
+    if [ -f "$ETC_DIR/gshadow" ] && [ -w "$ETC_DIR/gshadow" ] \
+        && ! grep -q '^nova:' "$ETC_DIR/gshadow"; then
+        printf 'nova:*::\n' >> "$ETC_DIR/gshadow" || true
+    fi
+    nova_group_exists
+}
+
+nova_user_exists() {
+    if command -v getent >/dev/null 2>&1 \
+        && getent passwd nova >/dev/null 2>&1; then
+        return 0
+    fi
+    [ -f "$ETC_DIR/passwd" ] && grep -q '^nova:' "$ETC_DIR/passwd"
+}
+
+nova_gid() {
+    awk -F: '$1 == "nova" { print $3; exit }' "$ETC_DIR/group" 2>/dev/null
+}
+
+append_nova_user() {
+    [ -f "$ETC_DIR/passwd" ] && [ -w "$ETC_DIR/passwd" ] || return 1
+    nova_user_exists && return 0
+    gid=$(nova_gid)
+    [ -n "$gid" ] || gid=101
+    # Prefer uid 100 (what novnc's postinst asks for); if taken, first
+    # free system uid — the postinst only needs the name to exist.
+    uid=100
+    while grep -q "^[^:]*:[^:]*:$uid:" "$ETC_DIR/passwd"; do
+        uid=$((uid + 1))
+        [ "$uid" -lt 1000 ] || return 1
+    done
+    printf 'nova:x:%s:%s::/var/lib/nova:/bin/bash\n' "$uid" "$gid" \
+        >> "$ETC_DIR/passwd" || return 1
+    if [ -f "$ETC_DIR/shadow" ] && [ -w "$ETC_DIR/shadow" ] \
+        && ! grep -q '^nova:' "$ETC_DIR/shadow"; then
+        printf 'nova:*:19000:0:99999:7:::\n' >> "$ETC_DIR/shadow" || true
+    fi
+    mkdir -p "$VAR_DIR/lib/nova" 2>/dev/null || true
+    chown "$uid:$gid" "$VAR_DIR/lib/nova" 2>/dev/null || true
+    nova_user_exists
+}
+
 ensure_nova_group() {
     case " $PACKAGES " in
         *' novnc '*) ;;
         *) return 0 ;;
     esac
-    command -v getent >/dev/null 2>&1 || return 0
-    command -v groupadd >/dev/null 2>&1 || return 0
-    getent group nova >/dev/null 2>&1 && return 0
-    clear_account_locks
-    if groupadd -g 101 nova 2>/dev/null \
-        || groupadd --system nova 2>/dev/null; then
-        log "created nova group for novnc"
+    if nova_group_exists && nova_user_exists; then
         return 0
     fi
     clear_account_locks
-    groupadd -g 101 nova 2>/dev/null \
-        || groupadd --system nova 2>/dev/null \
-        || log "could not pre-create nova group; leaving it to novnc postinst"
+    if ! nova_group_exists && command -v groupadd >/dev/null 2>&1; then
+        groupadd -g 101 nova 2>/dev/null \
+            || groupadd --system nova 2>/dev/null || true
+    fi
+    if ! nova_group_exists; then
+        clear_account_locks
+        append_nova_group || true
+    fi
+    if ! nova_user_exists && command -v useradd >/dev/null 2>&1; then
+        clear_account_locks
+        useradd -u 100 -g "$(nova_gid)" -d /var/lib/nova \
+            -s /bin/bash nova 2>/dev/null \
+            || useradd --system -g nova -d /var/lib/nova \
+                -s /bin/bash nova 2>/dev/null || true
+    fi
+    if ! nova_user_exists; then
+        clear_account_locks
+        append_nova_user || true
+    fi
+    if nova_group_exists && nova_user_exists; then
+        log "nova group and user present for novnc (direct account-file" \
+            "append fallback if groupadd/useradd locks fail here)"
+        return 0
+    fi
+    log "could not pre-create nova group/user; leaving it to novnc postinst"
 }
 
 # apt exits 0 with "already the newest version" even when a package is
@@ -168,6 +259,9 @@ packages_configured() {
 
 verify_configured() {
     packages_configured && return 0
+    # An unconfigured novnc means its postinst will run groupadd again;
+    # make sure nova exists first or the configure dies on the lock.
+    ensure_nova_group
     if [ "$REPAIR" = 1 ]; then
         clear_account_locks
         dpkg --configure -a || true
@@ -187,6 +281,10 @@ repair_state() {
     find "$VAR_DIR/lib/apt/lists" -mindepth 1 -maxdepth 1 \
         ! -name auxfiles ! -name lock -exec rm -rf {} + 2>/dev/null || true
     write_resolv
+    # Existing broken installs reach here with novnc unpacked and no
+    # nova group; configuring before creating it just recreates the
+    # groupadd lock failure (see ensure_nova_group).
+    ensure_nova_group
     dpkg --configure -a || true
     apt-get -f install -y || true
 }
@@ -198,6 +296,10 @@ prepare_resolv() {
 }
 
 acquire_provision_lock
+
+# Before repair/configure/apt: a previously broken novnc must find the
+# nova group already present (see ensure_nova_group).
+ensure_nova_group
 
 if [ "$REPAIR" = 1 ]; then
     log "repairing dpkg state"

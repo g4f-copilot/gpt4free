@@ -97,7 +97,8 @@ install)
     case " $* " in *" ca-certificates "*) exit 0 ;; esac
     count=$(cat "$STUB_STATE/apt-installs" 2>/dev/null || echo 0)
     count=$((count + 1)); echo "$count" > "$STUB_STATE/apt-installs"
-    if [ "$count" = 1 ] && [ ! -e "$STUB_STATE/nova-created" ]; then
+    if [ "$count" = 1 ] && [ ! -e "$STUB_STATE/nova-created" ] \\
+        && ! grep -q '^nova:' "$G4F_DESKTOP_ETC_DIR/group"; then
         touch "$STUB_STATE/unpacked"
         touch "$G4F_DESKTOP_ETC_DIR/group.13898"
         echo "groupadd: cannot lock /etc/group; try again later." >&2
@@ -107,7 +108,11 @@ install)
     if [ "$count" -gt 1 ]; then
         echo "novnc is already the newest version (1:1.6.0-2)."
     fi
-    [ -e "$STUB_STATE/nova-created" ] && touch "$STUB_STATE/configured"
+    if [ ! -e "$STUB_STATE/configure-always-fails" ] && \\
+        { [ -e "$STUB_STATE/nova-created" ] \\
+        || grep -q '^nova:' "$G4F_DESKTOP_ETC_DIR/group"; }; then
+        touch "$STUB_STATE/configured"
+    fi
     exit 0 ;;
 *) exit 0 ;;
 esac
@@ -115,8 +120,31 @@ esac
         # dpkg --configure -a: fails while the account lock exists; in
         # "flaky" mode the first post-unpack configure recreates the
         # lock and dies like the device log, the next one succeeds.
+        # In "groupadd-always-fails" mode (PRoot hardlink semantics,
+        # device log 2026-12-26) every configure of an unpacked novnc
+        # without an existing nova group recreates the lock failure,
+        # even right after all lock files were deleted.
         "dpkg": """#!/bin/sh
 [ -e "$STUB_STATE/configure-always-fails" ] && exit 82
+if [ -e "$STUB_STATE/unpacked" ] \\
+    && [ -e "$STUB_STATE/groupadd-always-fails" ] \\
+    && [ ! -e "$STUB_STATE/nova-created" ] \\
+    && ! grep -q '^nova:' "$G4F_DESKTOP_ETC_DIR/group"; then
+    touch "$G4F_DESKTOP_ETC_DIR/group.2738"
+    echo "Setting up novnc (1:1.6.0-2) ..." >&2
+    echo "groupadd: /etc/group.2738: lock file already used (nlink: 1)" >&2
+    echo "fatal: '/sbin/groupadd -g 101 nova' returned error code 10." >&2
+    exit 82
+fi
+# Group present but user missing: postinst dies in useradd instead
+# (device log after manual group creation, /etc/passwd.4537).
+if [ -e "$STUB_STATE/unpacked" ] \\
+    && [ -e "$STUB_STATE/groupadd-always-fails" ] \\
+    && ! grep -q '^nova:' "$G4F_DESKTOP_ETC_DIR/passwd"; then
+    touch "$G4F_DESKTOP_ETC_DIR/passwd.4537"
+    echo "useradd: /etc/passwd.4537: lock file already used (nlink: 1)" >&2
+    exit 82
+fi
 if [ -e "$G4F_DESKTOP_ETC_DIR/group.13898" ]; then
     echo "groupadd: /etc/group.13898: lock file already used" >&2
     exit 82
@@ -141,11 +169,26 @@ else
 fi
 """,
         "getent": """#!/bin/sh
-[ -e "$STUB_STATE/nova-created" ] && { echo 'nova:x:101:'; exit 0; }
+case "$1" in
+group)
+    [ -e "$STUB_STATE/nova-created" ] && { echo 'nova:x:101:'; exit 0; }
+    grep '^nova:' "$G4F_DESKTOP_ETC_DIR/group" && exit 0 ;;
+passwd)
+    [ -e "$STUB_STATE/nova-user-created" ] \\
+        && { echo 'nova:x:100:101::/var/lib/nova:/bin/bash'; exit 0; }
+    grep '^nova:' "$G4F_DESKTOP_ETC_DIR/passwd" && exit 0 ;;
+esac
 exit 2
+""",
+        "useradd": """#!/bin/sh
+[ -e "$STUB_STATE/groupadd-fails" ] && exit 10
+[ -e "$STUB_STATE/groupadd-always-fails" ] && exit 10
+touch "$STUB_STATE/nova-user-created"
+exit 0
 """,
         "groupadd": """#!/bin/sh
 [ -e "$STUB_STATE/groupadd-fails" ] && exit 10
+[ -e "$STUB_STATE/groupadd-always-fails" ] && exit 10
 [ -e "$G4F_DESKTOP_ETC_DIR/group.13898" ] && exit 10
 touch "$STUB_STATE/nova-created"
 exit 0
@@ -166,6 +209,11 @@ exit 0
         etc.mkdir()
         (etc / "group").write_text("root:x:0:\n", encoding="utf-8")
         (etc / "group-").write_text("root:x:0:\n", encoding="utf-8")
+        (etc / "passwd").write_text(
+            "root:x:0:0:root:/root:/bin/bash\n", encoding="utf-8")
+        (etc / "shadow").write_text("root:*:19000:0:99999:7:::\n",
+                                    encoding="utf-8")
+        (etc / "gshadow").write_text("root:*::\n", encoding="utf-8")
         state = Path(tmp, "state")
         state.mkdir()
         for flag in state_flags:
@@ -204,15 +252,37 @@ exit 0
         self.assertTrue((etc / "group-").exists())
 
     def test_already_newest_does_not_hide_unconfigured_novnc(self):
-        # groupadd keeps failing and the first configure retry recreates
-        # the lock (device log); apt then says "already newest". The
-        # installer must still drive novnc to configured, not succeed
+        # groupadd keeps failing (device log); apt would say "already
+        # newest" while novnc stays unconfigured. The installer must
+        # drive novnc to configured (direct group append), not succeed
         # on apt's exit code alone.
-        result, state, _ = self.run_installer(
+        result, state, etc = self.run_installer(
             state_flags=("groupadd-fails", "flaky-configure"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((state / "configured").exists())
-        self.assertIn("not configured", result.stdout)
+        self.assertIn("nova:x:101:",
+                      (etc / "group").read_text(encoding="utf-8"))
+
+    def test_broken_install_repaired_when_groupadd_always_fails(self):
+        # Device log 2026-12-26: existing broken install (novnc already
+        # unpacked, no nova group), all lock files deleted by hand,
+        # dpkg --configure -a immediately recreates the groupadd lock
+        # failure. Repair must create nova by direct /etc/group append
+        # before configuring, since groupadd itself never succeeds.
+        result, state, etc = self.run_installer(
+            state_flags=("unpacked", "groupadd-always-fails"))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("nova:x:101:",
+                      (etc / "group").read_text(encoding="utf-8"))
+        # Postinst also creates the nova user; with useradd locks broken
+        # the same way, repair must append passwd/shadow entries too.
+        self.assertIn("nova:x:100:101::/var/lib/nova:/bin/bash",
+                      (etc / "passwd").read_text(encoding="utf-8"))
+        self.assertIn("nova:*:", (etc / "shadow").read_text(encoding="utf-8"))
+        self.assertIn("nova:*::",
+                      (etc / "gshadow").read_text(encoding="utf-8"))
+        self.assertTrue((state / "configured").exists())
+        self.assertIn("direct", result.stdout)
 
     def test_persistently_unconfigured_package_fails_loudly(self):
         # Negative case: configure never succeeds, apt always claims
